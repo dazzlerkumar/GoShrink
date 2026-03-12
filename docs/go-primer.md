@@ -122,3 +122,61 @@ func (g *Generator) NextID() int64 {
 *   **`sync.Mutex`**: In Go, the `mu.Lock()` and `mu.Unlock()` pattern ensures that only *one* goroutine can execute this code at a time. This is critical to prevent two requests from getting the same ID.
 *   **Bit Shifting (`<<`)**: We move the timestamp 22 bits to the left, and the machine ID 12 bits to the left, then use the OR operator (`|`) to combine them with the sequence.
 *   **Zero Round-Trips**: Because IDs are generated in-memory, we save a database round-trip for every new link created.
+
+---
+
+## 5. Base62 Encoding (`pkg/base62`)
+
+We convert the numeric **Snowflake ID** into a human-readable short string using Base62.
+
+### Why Base62?
+*   **Readability**: Uses `a-z`, `A-Z`, and `0-9`. No special characters like `+` or `/` (Base64), making it URL-safe.
+*   **Density**: A 64-bit integer becomes a ~10 character string.
+*   **Alphabet**: `abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789`
+
+### Implementation Detail
+In `pkg/base62/base62.go`, we implement raw conversion logic.
+
+*   `Encode(n int64)`: Repeatedly divides the number by 62 and uses the remainder as an index into the alphabet.
+*   `Decode(s string)`: Reverses the process to get back the original Snowflake ID.
+
+---
+
+## 6. Database Schema & Partitioning (`migrations/`)
+
+We use PostgreSQL with **declarative partitioning** to handle billions of URLs efficiently.
+
+### Schema Highlights (`001_create_url_mappings.sql`)
+*   **ID**: The 64-bit Snowflake ID.
+*   **Short Code**: The indexed Base62 string (our lookup key).
+*   **Partitioning**: We use `PARTITION BY RANGE (created_at)`.
+
+### Why Partitioning?
+As the `url_mappings` table grows, the index on `short_code` would become too large to fit in memory, slowing down redirections. 
+
+Partitioning splits the table into physical "mini-tables" (e.g., by year or month). When we query, PostgreSQL only scans the relevant partition, keeping our index lookups extremely fast (<10ms) regardless of total data size.
+
+The "Bucket" (`url_mappings_2026`) is the actual **physical table** where the data lives. The main `url_mappings` table becomes a **"Virtual Table"** (or a Router).
+
+### Benefits of the "Bucket" strategy:
+
+| Benefit | How it works |
+|---|---|
+| **Instant Deletes** | If you want to delete all links from 2020, you don't run a slow DELETE query. You simply DROP the 2020 bucket. It takes milliseconds and uses zero CPU. |
+| **Localized Crashes** | If the index for the 2025 bucket gets corrupted, your 2026 data remains perfectly safe and fast. |
+| **Tiered Storage** | You can put the "2026 Bucket" on a super-fast SSD and move the "2023 Bucket" to a cheaper, slower hard drive to save company money. |
+
+### How they work together (The Flow)
+When your Go code runs `SELECT * FROM url_mappings WHERE short_code = 'abc' AND created_at = '2026-03-13'`, here is what happens:
+
+1. The Partition Handler looks at the `created_at` date.
+2. It says, *"Okay, this belongs in the 2026 bucket."*
+3. It ignores the 2023, 2024, and 2025 buckets entirely.
+4. It performs a very fast search on a tiny index inside the 2026 bucket.
+
+### Indexing
+```sql
+CREATE INDEX idx_short_code ON url_mappings (short_code);
+```
+This creates an index on the `short_code` column of the `url_mappings` table. This index is used to quickly find a URL mapping by its short code. 
+B-tree indexes are used to quickly find rows in a table based on the values in one or more columns. They are implemented as a tree of nodes, where each node contains a sorted list of values and pointers to child nodes. 
