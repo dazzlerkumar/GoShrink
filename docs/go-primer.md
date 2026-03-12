@@ -78,3 +78,47 @@ In `internal/config/config.go`, we implement a "Standard Library Only" pattern f
 ### Why this structure?
 *   **Separation of Concerns**: `main.go` only wires things up. The actual logic for *how* config is loaded stays in `internal/config`.
 *   **Encapsulation**: Using `internal/` ensures our configuration internals don't leak out to other parts of the system or external users.
+
+---
+
+## 4. Custom Snowflake ID (`pkg/snowflake`)
+Instead of a database sequence or UUID, we use a custom Snowflake generator. This produces **64-bit unique integers** that are time-ordered.
+
+#### How it Works (Bit Packing)
+We pack three different pieces of information into a single 64-bit integer using bitwise operations:
+1.  **Timestamp (41 bits)**: Time in milliseconds since a custom epoch (Nov 2023). This gives us ~69 years of IDs.
+2.  **Machine ID (10 bits)**: Unique ID for the server/node. Allows up to 1024 separate nodes to generate IDs simultaneously without collision.
+3.  **Sequence (12 bits)**: A counter that increments if multiple IDs are requested in the same millisecond. Allows 4096 IDs per millisecond per machine.
+
+#### The Code (pkg/snowflake/snowflake.go)
+```go
+func (g *Generator) NextID() int64 {
+    g.mu.Lock()         // 1. Thread Safety (Atomic access)
+    defer g.mu.Unlock()
+
+    now := time.Now().UnixMilli() - epoch
+
+    if now == g.lastTimestamp {
+        g.sequence = (g.sequence + 1) & maxSequence // 2. Increment Sequence
+        if g.sequence == 0 {
+            for now <= g.lastTimestamp {            // 3. Wait for Next Millisecond
+                now = time.Now().UnixMilli() - epoch
+            }
+        }
+    } else {
+        g.sequence = 0                             // 4. Reset Sequence
+    }
+
+    g.lastTimestamp = now
+
+    // 5. Bitwise Packing
+    return (now << (machineBits + sequenceBits)) |
+           (g.machineID << sequenceBits) |
+           g.sequence
+}
+```
+
+#### Key Concepts Used:
+*   **`sync.Mutex`**: In Go, the `mu.Lock()` and `mu.Unlock()` pattern ensures that only *one* goroutine can execute this code at a time. This is critical to prevent two requests from getting the same ID.
+*   **Bit Shifting (`<<`)**: We move the timestamp 22 bits to the left, and the machine ID 12 bits to the left, then use the OR operator (`|`) to combine them with the sequence.
+*   **Zero Round-Trips**: Because IDs are generated in-memory, we save a database round-trip for every new link created.

@@ -31,9 +31,11 @@ go get github.com/go-chi/chi/v5          # HTTP router
 go get github.com/jmoiron/sqlx           # SQL toolkit
 go get github.com/lib/pq                 # PostgreSQL driver
 go get github.com/redis/go-redis/v9      # Redis client
-go get github.com/spf13/viper            # Config management
 go get go.uber.org/zap                   # Structured logging
 ```
+
+> **Note on viper**: We initially included Viper but shifted to a zero-dependency
+> approach using the standard library (Phase 1) to keep the project slim.
 
 > **📝 Note — Go Modules (`go.mod`)**
 >
@@ -47,32 +49,82 @@ go get go.uber.org/zap                   # Structured logging
 
 ## Phase 1 — Configuration Layer (`internal/config`)
 
-### Step 1: Define the Config Struct
+### Step 1: Define the Config Struct & Loader
 
 **`internal/config/config.go`**
 
 ```go
 package config
 
-import "github.com/spf13/viper"
+import (
+    "bufio"
+    "fmt"
+    "os"
+    "strings"
+)
 
 type Config struct {
-    ServerPort  string `mapstructure:"SERVER_PORT"`
-    DatabaseURL string `mapstructure:"DATABASE_URL"`
-    RedisAddr   string `mapstructure:"REDIS_ADDR"`
-    MachineID   int64  `mapstructure:"MACHINE_ID"`
+    ServerPort  string
+    DatabaseURL string
+    RedisAddr   string
+    MachineID   int64
 }
 
 func Load() (*Config, error) {
-    viper.SetConfigFile(".env")
-    viper.AutomaticEnv()
-
-    if err := viper.ReadInConfig(); err != nil {
-        return nil, err
+    if err := loadEnvFile(".env"); err != nil && !os.IsNotExist(err) {
+        return nil, fmt.Errorf("loading .env: %w", err)
     }
 
-    var cfg Config
-    return &cfg, viper.Unmarshal(&cfg)
+    cfg := &Config{
+        ServerPort:  getEnv("SERVER_PORT", "8080"),
+        DatabaseURL: getEnv("DATABASE_URL", ""),
+        RedisAddr:   getEnv("REDIS_ADDR", "localhost:6379"),
+    }
+
+    if cfg.DatabaseURL == "" {
+        return nil, fmt.Errorf("DATABASE_URL is required")
+    }
+
+    var machineID int64
+    if id := os.Getenv("MACHINE_ID"); id != "" {
+        fmt.Sscan(id, &machineID)
+    }
+    cfg.MachineID = machineID
+
+    return cfg, nil
+}
+
+func getEnv(key, fallback string) string {
+    if v := os.Getenv(key); v != "" {
+        return v
+    }
+    return fallback
+}
+
+func loadEnvFile(path string) error {
+    f, err := os.Open(path)
+    if err != nil {
+        return err
+    }
+    defer f.Close()
+
+    scanner := bufio.NewScanner(f)
+    for scanner.Scan() {
+        line := strings.TrimSpace(scanner.Text())
+        if line == "" || strings.HasPrefix(line, "#") {
+            continue
+        }
+        key, value, ok := strings.Cut(line, "=")
+        if !ok {
+            continue
+        }
+        key = strings.TrimSpace(key)
+        value = strings.Trim(strings.TrimSpace(value), `"'`)
+        if err := os.Setenv(key, value); err != nil {
+            return err
+        }
+    }
+    return scanner.Err()
 }
 ```
 
@@ -85,14 +137,13 @@ REDIS_ADDR=localhost:6379
 MACHINE_ID=1
 ```
 
-> **📝 Note — `struct` Tags & `viper.Unmarshal`**
+> **📝 Note — Zero-Dependency Configuration**
 >
-> The backtick annotations like `` `mapstructure:"SERVER_PORT"` `` are **struct
-> tags** — metadata attached to fields that libraries read at runtime using
-> Go's `reflect` package. `viper.Unmarshal` uses these tags to automatically
-> map environment variables or config file keys into your typed struct, giving
-> you a single strongly-typed config object instead of scattered `os.Getenv`
-> calls throughout the codebase.
+> Instead of using external libraries like Viper, we use a custom `.env` parser
+> built with `bufio.Scanner` and `strings.Cut`. This keeps our dependency graph
+> clean and makes the application faster to build and deploy. We use `os.Getenv`
+> for retrieving values and `fmt.Sscan` for basic type conversion (like string
+> to `int64`).
 
 ---
 
@@ -857,7 +908,6 @@ volumes:
 | `sqlx` | `github.com/jmoiron/sqlx` | SQL with struct scanning |
 | `pq` | `github.com/lib/pq` | PostgreSQL driver |
 | `go-redis` | `github.com/redis/go-redis/v9` | Redis client |
-| `viper` | `github.com/spf13/viper` | Config & env management |
 | `zap` | `go.uber.org/zap` | Structured, high-perf logging |
 
 ---
