@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 
-	"goshrink/internal/store"
+	"github.com/dazzlerkumar/goshrink/internal/store"
 
 	"github.com/jmoiron/sqlx"
 )
